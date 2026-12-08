@@ -1,6 +1,12 @@
 {
-  "schema": 2,
+  "schema": 3,
   "name": "Zapret",
-  "version": "1.0.0",
-  "provides": "zapret"
+  "version": "1.1.0",
+  "companion": {
+    "windows-x64": {
+      "tag": "v1.1.0",
+      "asset": "ZapretMod-Windows-AMD64.exe",
+      "sha256": "9f822c4d05ffca4257a7bb39748a8c78a961a0b29acf7fa314189b1f84d8f36d"
+    }
+  }
 }
