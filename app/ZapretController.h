@@ -13,6 +13,7 @@
 
 class QNetworkAccessManager;
 class QNetworkReply;
+class QProcess;
 
 namespace devour::app {
 
@@ -124,7 +125,9 @@ private:
     [[nodiscard]] bool saveSelection(const QString& directory, const QString& profile);
     void startProcess(RunningProfile profile);
     void handleLaunchFailure(const QString& error);
+    void processStarted(RunningProfile profile);
     void stopProcess();
+    [[nodiscard]] bool processAlive() const;
     void updateError(QString error = {});
     void observeProcess();
     void continueTuning();
@@ -151,7 +154,11 @@ private:
     bool starting_ = false;
     bool cancelStart_ = false;
     bool stopping_ = false;
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    QProcess* process_ = nullptr;
+#else
     void* process_ = nullptr;
+#endif
     QTimer processTimer_;
     QElapsedTimer switchLaunchTimer_;
     QTimer tuningTimer_;

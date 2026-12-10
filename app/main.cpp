@@ -89,7 +89,7 @@ public:
             layout->addWidget(message);
         }
         directory_->setReadOnly(true);
-        directory_->setPlaceholderText(tr("Choose an extracted bundle"));
+        directory_->setPlaceholderText(tr("Choose a local Zapret bundle"));
         checkAddress_->setReadOnly(true);
         checkAddress_->setPlaceholderText(tr("Not configured"));
         activeProfile_->setTextFormat(Qt::PlainText);
@@ -121,12 +121,25 @@ private:
     [[nodiscard]] QString errorMessage() const
     {
         const auto error = controller_.error();
-        if (error == "directory") return tr("Choose a bundle folder containing bin/winws.exe.");
+        if (error == "directory") {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            return tr("Choose a bundle folder containing an executable nfq/nfqws or bin/nfqws.");
+#else
+            return tr("Choose a bundle folder containing bin/winws.exe.");
+#endif
+        }
         if (error == "profile") return tr("Choose a supported profile.");
         if (error == "configuration") return tr("The profile contains unsupported or invalid arguments.");
         if (error == "elevation_cancelled") return tr("Windows elevation was cancelled.");
         if (error == "already_running") return tr("Stop the other running instance of the packet processor first.");
-        if (error == "launch") return tr("The profile could not start.");
+        if (error == "launch") {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            return tr("nfqws could not stay running. Check the bundle, NFQUEUE configuration and permissions.");
+#else
+            return tr("The profile could not start.");
+#endif
+        }
+        if (error == "privileged_manager") return tr("Open this profile manager as a standard user.");
         if (error == "stop") return tr("The running process could not stop.");
         if (error == "profile_name") return tr("Enter a unique name for the profile.");
         if (error == "profile_limit") return tr("The custom profile limit has been reached.");
@@ -134,7 +147,7 @@ private:
         if (error == "switch_failed") return tr("The selected profile failed and the process is stopped.");
         if (error == "storage") return tr("The settings could not be saved.");
         if (error == "check_url") return tr("Enter an HTTPS address for the check.");
-        if (error == "unsupported") return tr("This companion is available on Windows.");
+        if (error == "unsupported") return tr("This platform is unsupported.");
         return {};
     }
 
@@ -203,7 +216,7 @@ private:
         stop_->setEnabled(supported && !busy && running);
         tune_->setEnabled(controller_.tuning() || controller_.canTune());
         tune_->setText(controller_.tuning() ? tr("&Cancel search") : tr("&Find stable profile"));
-        state_->setText(!supported ? tr("This companion is available on Windows.")
+        state_->setText(!supported ? tr("This platform is unsupported.")
             : busy && !controller_.tuning() ? tr("Updating the running process…")
             : running ? tr("Running") : tr("Stopped"));
         checkStatus_->setText(connectionStatus());

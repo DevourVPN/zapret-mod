@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(ZapretMod VERSION 1.1.0 LANGUAGES CXX)
+project(ZapretMod VERSION 1.2.0 LANGUAGES CXX)
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Network Widgets)
 qt_standard_project_setup(REQUIRES 6.8)
@@ -19,6 +19,8 @@ if(WIN32)
     set_target_properties(ZapretMod PROPERTIES OUTPUT_NAME "ZapretMod-Windows-AMD64")
     configure_file(app/version.rc.in version.rc @ONLY)
     target_sources(ZapretMod PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(ZapretMod PROPERTIES OUTPUT_NAME "ZapretMod-Linux-AMD64")
 endif()
 
 include(CTest)

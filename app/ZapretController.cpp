@@ -6,6 +6,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSet>
@@ -20,6 +21,9 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
+#elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include <utility>
@@ -37,10 +41,8 @@ constexpr int CheckSampleDelayMilliseconds = 500;
 constexpr int CheckIntervalMilliseconds = 60000;
 constexpr int CheckTimeoutMilliseconds = 5000;
 constexpr int MinimumStableSamples = 2;
-#ifdef _WIN32
 constexpr int ProcessPollMilliseconds = 250;
 constexpr int SwitchConfirmationMilliseconds = 500;
-#endif
 
 [[nodiscard]] std::optional<QUrl> parseCheckUrl(const QString& input)
 {
@@ -86,9 +88,14 @@ constexpr int SwitchConfirmationMilliseconds = 500;
 
 [[nodiscard]] bool isProfileName(const QString& name)
 {
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    static const QRegularExpression profileName(
+        QStringLiteral(R"(\Ageneral(?: \([^\x00-\x1f<>:"/\\|?*]+\))?\.conf\z)"));
+#else
     static const QRegularExpression profileName(
         QStringLiteral(R"(\Ageneral(?: \([^\x00-\x1f<>:"/\\|?*]+\))?\.bat\z)"),
         QRegularExpression::CaseInsensitiveOption);
+#endif
     return profileName.match(name).hasMatch();
 }
 
@@ -107,6 +114,7 @@ constexpr int SwitchConfirmationMilliseconds = 500;
 
 // Only the argument list of the single winws launch line is data. All other
 // batch commands, including helper calls and environment changes, stay inert.
+#if !defined(Q_OS_LINUX) || defined(Q_OS_ANDROID)
 [[nodiscard]] QString profileCommand(const QString& text)
 {
     static const QRegularExpression startLine(QStringLiteral(R"(\A@?start\b)"),
@@ -137,6 +145,7 @@ constexpr int SwitchConfirmationMilliseconds = 500;
     // completed command. Older Flowseal bundles include one such profile.
     return found && command.size() < CommandCharactersLimit ? command.trimmed() : QString{};
 }
+#endif
 
 [[nodiscard]] std::optional<QStringList> profileArguments(const QString& command, const QDir& root)
 {
@@ -149,7 +158,10 @@ constexpr int SwitchConfirmationMilliseconds = 500;
         QStringLiteral(R"(\A%(BIN|LISTS)%([A-Za-z0-9_][A-Za-z0-9_. -]*\.(?:bin|txt))\z)"));
     static const QRegularExpression hexData(QStringLiteral(R"(\A0x(?:[A-Fa-f0-9]{2})+\z)"));
     static const QSet<QString> scalarOptions{
-        "wf-tcp", "wf-udp", "filter-l3", "filter-l7", "filter-tcp", "filter-udp",
+#if !defined(Q_OS_LINUX) || defined(Q_OS_ANDROID)
+        "wf-tcp", "wf-udp",
+#endif
+        "filter-l3", "filter-l7", "filter-tcp", "filter-udp",
         "dpi-desync", "dpi-desync-autottl", "dpi-desync-fake-tls-mod", "dpi-desync-fooling",
         "dpi-desync-repeats", "dpi-desync-split-pos", "dpi-desync-split-seqovl", "dpi-desync-ttl",
     };
@@ -165,6 +177,13 @@ constexpr int SwitchConfirmationMilliseconds = 500;
         offset = match.capturedEnd();
         const auto option = match.captured(1);
         auto value = match.captured(2).isEmpty() ? match.captured(3) : match.captured(2);
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+        if (option == "qnum") {
+            bool ok = false;
+            const auto queue = value.toUInt(&ok);
+            if (!ok || value != QString::number(queue) || queue > 65535) return std::nullopt;
+        } else
+#endif
         if (scalarOptions.contains(option)) {
             if (value.isEmpty() ? option != "dpi-desync-autottl" : !scalar.match(value).hasMatch())
                 return std::nullopt;
@@ -195,20 +214,55 @@ constexpr int SwitchConfirmationMilliseconds = 500;
     if (!profile.open(QIODevice::ReadOnly) || profile.size() > ProfileBytesLimit) return {};
     const auto raw = profile.read(ProfileBytesLimit + 1);
     if (raw.size() > ProfileBytesLimit || raw.contains('\0')) return {};
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    // A native profile is an argument list. A line beginning with # is a comment.
+    QStringList options;
+    for (const auto& line : QString::fromUtf8(raw).split(u'\n')) {
+        const auto text = line.trimmed();
+        if (!text.isEmpty() && !text.startsWith(u'#')) options.append(text);
+    }
+    return options.join(u' ');
+#else
     return profileCommand(QString::fromUtf8(raw));
+#endif
+}
+
+[[nodiscard]] QString bundleExecutable(const QString& directory)
+{
+    if (!localPath(directory, true)) return {};
+    const QDir bundle(directory);
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    for (const auto& relative : {"nfq/nfqws", "bin/nfqws"}) {
+        const auto path = bundle.filePath(QLatin1StringView(relative));
+        if (!localPath(path, false) || !QFileInfo(path).isExecutable()) continue;
+        struct stat info{};
+        if (::stat(QFile::encodeName(path).constData(), &info) == 0 && !(info.st_mode & (S_ISUID | S_ISGID)))
+            return path;
+    }
+    return {};
+#else
+    const auto bin = bundle.filePath("bin");
+    const auto path = QDir(bin).filePath("winws.exe");
+    return localPath(bin, true) && localPath(path, false) ? path : QString{};
+#endif
 }
 
 [[nodiscard]] std::optional<ZapretLaunchProfile> resolveArguments(const QString& directory,
     const QString& command)
 {
     const QDir root(directory);
-    const auto bin = root.filePath("bin");
-    const auto executable = QDir(bin).filePath("winws.exe");
-    if (!localPath(directory, true) || !localPath(bin, true) || !localPath(executable, false))
-        return std::nullopt;
+    const auto executable = bundleExecutable(directory);
+    if (executable.isEmpty()) return std::nullopt;
     auto arguments = profileArguments(command, root);
     if (!arguments) return std::nullopt;
-    return ZapretLaunchProfile{executable, bin, std::move(*arguments)};
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    qsizetype queues = 0;
+    for (const auto& argument : *arguments) {
+        if (argument.startsWith(QStringLiteral("--qnum="))) ++queues;
+    }
+    if (queues != 1) return std::nullopt;
+#endif
+    return ZapretLaunchProfile{executable, QFileInfo(executable).absolutePath(), std::move(*arguments)};
 }
 
 [[nodiscard]] bool isCustomProfileId(const QString& id)
@@ -281,12 +335,17 @@ ZapretController::~ZapretController()
         if (WaitForSingleObject(process_, 0) == WAIT_TIMEOUT) TerminateProcess(process_, ERROR_CANCELLED);
         CloseHandle(process_);
     }
+#elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    if (process_) {
+        process_->kill();
+        process_->waitForFinished(2000);
+    }
 #endif
 }
 
 bool ZapretController::supported() const
 {
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID))
     return true;
 #else
     return false;
@@ -385,13 +444,16 @@ void ZapretController::chooseDirectory(const QUrl& folder)
 {
     if (!supported() || running() || busy()) return;
     const auto directory = QDir::cleanPath(QDir::fromNativeSeparators(folder.toLocalFile()));
-    if (!folder.isLocalFile() || !localPath(directory, true) ||
-        !localPath(QDir(directory).filePath("bin/winws.exe"), false)) {
+    if (!folder.isLocalFile() || bundleExecutable(directory).isEmpty()) {
         updateError("directory");
         return;
     }
     auto builtins = listProfiles(directory);
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    const auto general = builtins.indexOf("general.conf");
+#else
     const auto general = builtins.indexOf("general.bat");
+#endif
     const auto profile = customProfiles_.contains(selectedProfile_) ||
         (directory == directory_ && builtins.contains(selectedProfile_)) ? selectedProfile_ :
         builtins.value(general >= 0 ? general : 0);
@@ -523,12 +585,10 @@ void ZapretController::continueTuning()
 
     if (running()) {
         if (target && active_->id == target->id && active_->launch.arguments == target->launch.arguments) {
-#ifdef _WIN32
-            if (WaitForSingleObject(process_, 0) != WAIT_TIMEOUT) {
+            if (!processAlive()) {
                 observeProcess();
                 return;
             }
-#endif
             if (testing) updateError();
             else if (!switchLaunchTimer_.isValid()) finishTuning();
         } else {
@@ -625,6 +685,39 @@ void ZapretController::startProcess(RunningProfile profile)
         return;
     }
     process_ = launch.hProcess;
+#elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    if (::geteuid() == 0) { handleLaunchFailure("privileged_manager"); return; }
+    starting_ = true;
+    cancelStart_ = false;
+    updateError();
+    if (cancelStart_ || !enabled_) {
+        starting_ = false;
+        updateError();
+        return;
+    }
+    auto* child = new QProcess(this);
+    child->setWorkingDirectory(profile.launch.workingDirectory);
+    child->setStandardOutputFile(QProcess::nullDevice());
+    child->setStandardErrorFile(QProcess::nullDevice());
+    child->start(profile.launch.executable, profile.launch.arguments);
+    const bool launched = child->waitForStarted(2000);
+    starting_ = false;
+    if (!launched) {
+        delete child;
+        if (cancelStart_ || !enabled_) updateError();
+        else handleLaunchFailure("launch");
+        return;
+    }
+    process_ = child;
+#else
+    Q_UNUSED(profile);
+    return;
+#endif
+    processStarted(std::move(profile));
+}
+
+void ZapretController::processStarted(RunningProfile profile)
+{
     active_ = std::move(profile);
     if (switching_ || (tuning_ && !tuning_->result.isEmpty())) switchLaunchTimer_.start();
     processTimer_.start(ProcessPollMilliseconds);
@@ -637,9 +730,6 @@ void ZapretController::startProcess(RunningProfile profile)
         }
         updateError();
     }
-#else
-    Q_UNUSED(profile);
-#endif
 }
 
 void ZapretController::handleLaunchFailure(const QString& error)
@@ -677,8 +767,8 @@ void ZapretController::stop()
 
 void ZapretController::stopProcess()
 {
-#ifdef _WIN32
     if (!process_ || stopping_) return;
+#ifdef _WIN32
     if (WaitForSingleObject(process_, 0) != WAIT_OBJECT_0 && !TerminateProcess(process_, ERROR_CANCELLED) &&
         WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) {
         if (tuning_) { finishTuning("stop"); return; }
@@ -686,9 +776,22 @@ void ZapretController::stopProcess()
         updateError("stop");
         return;
     }
+#elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    process_->kill();
+#endif
     stopping_ = true;
     updateError();
     if (process_) observeProcess();
+}
+
+bool ZapretController::processAlive() const
+{
+#ifdef _WIN32
+    return process_ && WaitForSingleObject(process_, 0) == WAIT_TIMEOUT;
+#elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    return process_ && process_->state() != QProcess::NotRunning;
+#else
+    return false;
 #endif
 }
 
@@ -759,13 +862,11 @@ void ZapretController::synchronizeConnectionCheck()
 void ZapretController::checkConnection()
 {
     if (!shouldCheckConnection() || checkReply_) return;
-#ifdef _WIN32
     // The timer may run just before the process monitor observes an exit.
-    if (WaitForSingleObject(process_, 0) != WAIT_TIMEOUT) {
+    if (!processAlive()) {
         observeProcess();
         return;
     }
-#endif
     if (!checkNetwork_) checkNetwork_ = new QNetworkAccessManager(this);
     // Measure a fresh connection for each request, including when the profile changes.
     checkNetwork_->clearConnectionCache();
@@ -801,12 +902,10 @@ void ZapretController::connectionCheckFinished(QNetworkReply* reply)
         if (resetConnectionCheck()) emit checkChanged();
         return;
     }
-#ifdef _WIN32
-    if (WaitForSingleObject(process_, 0) != WAIT_TIMEOUT) {
+    if (!processAlive()) {
         observeProcess();
         return;
     }
-#endif
 
     const auto error = reply->error();
     const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -845,15 +944,19 @@ void ZapretController::updateError(QString error)
 
 void ZapretController::observeProcess()
 {
-#ifdef _WIN32
     if (!process_) return;
+#ifdef _WIN32
     const auto status = WaitForSingleObject(process_, 0);
     if (status != WAIT_OBJECT_0) {
-        if (status == WAIT_TIMEOUT && tuning_ && !tuning_->result.isEmpty() && !stopping_ &&
+        if (status != WAIT_TIMEOUT) return;
+#else
+    if (processAlive()) {
+#endif
+        if (tuning_ && !tuning_->result.isEmpty() && !stopping_ &&
             switchLaunchTimer_.isValid() && switchLaunchTimer_.hasExpired(SwitchConfirmationMilliseconds)) {
             switchLaunchTimer_.invalidate();
             continueTuning();
-        } else if (status == WAIT_TIMEOUT && switching_ && !stopping_ &&
+        } else if (switching_ && !stopping_ &&
             switchLaunchTimer_.hasExpired(SwitchConfirmationMilliseconds)) {
             const auto outcome = switching_->restoring ? QStringLiteral("switch_restored") : QString{};
             switching_.reset();
@@ -861,7 +964,11 @@ void ZapretController::observeProcess()
         }
         return;
     }
+#ifdef _WIN32
     CloseHandle(process_);
+#elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+    process_->deleteLater();
+#endif
     process_ = nullptr;
     active_.reset();
     processTimer_.stop();
@@ -876,7 +983,6 @@ void ZapretController::observeProcess()
         tuningResult_.clear();
         handleLaunchFailure("launch");
     }
-#endif
 }
 
 } // namespace devour::app
