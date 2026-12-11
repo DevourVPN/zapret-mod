@@ -1,0 +1,44 @@
+{
+  "zapret": {
+    "version": "v72.13",
+    "commit": "87e058624c72863db53bdaf7fb6f16576dddb6ab",
+    "license": "MIT",
+    "binaryArchive": {
+      "url": "https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip",
+      "sha256": "c493e33a0dc4eba23a8686efdaba55f59755ad6ade3564aebd9d13f4c65e2e0c"
+    },
+    "sourceArchive": {
+      "asset": "Zapret-v72.13-source.tar.gz",
+      "url": "https://codeload.github.com/bol-van/zapret/tar.gz/87e058624c72863db53bdaf7fb6f16576dddb6ab",
+      "sha256": "b811523c2ccae623a78a3244a3af65eb97dcc3be9617b0e9709fa4f88620e193"
+    }
+  },
+  "winDivert": {
+    "version": "2.2.2-A",
+    "commit": "1789526ecfb9ff5397c94f9f54c1a3dc2fb60440",
+    "license": "LGPL-3.0-only",
+    "binaryArchive": {
+      "url": "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip",
+      "sha256": "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"
+    },
+    "sourceArchive": {
+      "asset": "WinDivert-2.2.2-source.tar.gz",
+      "url": "https://codeload.github.com/basil00/WinDivert/tar.gz/1789526ecfb9ff5397c94f9f54c1a3dc2fb60440",
+      "sha256": "2955621df8f6ef32ad65170f0c0f11bd2f261cf5a960624f416d0b9c6343e99c"
+    }
+  },
+  "cygwin": {
+    "version": "3.4.10-1",
+    "commit": "89a1e4a573d40b233011402f42630b970ff71291",
+    "license": "LGPL-3.0-or-later with the Cygwin linking exception",
+    "binaryArchive": {
+      "url": "https://ftp.cvut.cz/mirrors/cygwin.com/x86_64/release/cygwin/cygwin-3.4.10-1.tar.xz",
+      "sha256": "bb81511484de5e0182b0baefad1bd1abee618fa0656a25b283b0a32ff72ac088"
+    },
+    "sourceArchive": {
+      "asset": "cygwin-3.4.10-1-src.tar.xz",
+      "url": "https://ftp.cvut.cz/mirrors/cygwin.com/x86_64/release/cygwin/cygwin-3.4.10-1-src.tar.xz",
+      "sha256": "ac70af0d4e644732f74946f55f7bafe010bab9b9da39a9327c3f0367f1fa43a2"
+    }
+  }
+}

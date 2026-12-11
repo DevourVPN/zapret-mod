@@ -1,4 +1,4 @@
-The Linux AppImage contains dynamically linked Qt Base and Qt Wayland libraries
+The Linux AppImage contains dynamically linked Qt Base libraries
 available under the GNU LGPL version 3 and components with separate terms listed
 in the upstream source SBOM. The corresponding unmodified sources are available
 from https://download.qt.io/official_releases/qt/6.11/6.11.0/submodules/ and the
@@ -12,3 +12,7 @@ ICU is distributed by Qt under the Unicode License. ICU source and its license
 are available at https://github.com/unicode-org/icu/releases/tag/release-73-2 .
 The AppImage runtime and its sources are documented at
 https://github.com/AppImage/type2-runtime .
+
+The bundled `nfqws` executable is from Zapret v72.13. Its corresponding source
+is available at https://github.com/bol-van/zapret/tree/v72.13 and its MIT notice
+is included as Zapret-MIT.txt.

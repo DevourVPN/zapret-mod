@@ -7,6 +7,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -46,6 +47,28 @@ bool prepareBundle(const QString& path)
         writeFile(bundle.filePath("bin/winws.exe"), "not a runnable program") &&
         writeFile(bundle.filePath("lists/sample hosts.txt"), "example.invalid\n");
 }
+
+#ifdef Q_OS_WIN
+void* launchInertBrokerProcess(const QString& bundle, const QString& arguments)
+{
+    const auto profile = ZapretController::resolveEngineProfile(bundle, arguments);
+    if (!profile || profile->arguments.size() != 1) return nullptr;
+    const auto image = QDir::toNativeSeparators(profile->executable).toStdWString();
+    const auto work = QDir::toNativeSeparators(profile->workingDirectory).toStdWString();
+    auto command = L"\"" + image + L"\" " + profile->arguments.first().toStdWString();
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+        nullptr, work.c_str(), &startup, &process)) return nullptr;
+    HANDLE handle = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), process.hProcess, GetCurrentProcess(), &handle,
+        SYNCHRONIZE | PROCESS_TERMINATE, FALSE, 0)) TerminateProcess(process.hProcess, ERROR_CANCELLED);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return handle;
+}
+#endif
 
 class CheckReply final : public QNetworkReply {
 public:
@@ -112,6 +135,7 @@ private slots:
     void picksStableProfileAndRestoresOnFailureOrCancel();
 #if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
     void managesNativeLinuxProfiles();
+    void rebindsOnlyValidSavedQueueArguments();
     void selectsStableNativeLinuxProfile();
 #endif
 };
@@ -478,7 +502,6 @@ void ZapretControllerTests::checksCurrentConnectionAndDiscardsOldResults()
 void ZapretControllerTests::picksStableProfileAndRestoresOnFailureOrCancel()
 {
 #ifdef _WIN32
-    if (!IsUserAnAdmin()) QSKIP("Run the inert launch test from an already elevated shell.");
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QDir bundle(QDir(directory.path()).canonicalPath());
@@ -492,10 +515,18 @@ void ZapretControllerTests::picksStableProfileAndRestoresOnFailureOrCancel()
     const auto settings = bundle.filePath("zapret.ini");
     CheckNetwork network;
     ZapretController controller(settings, nullptr, &network);
+    bool brokerReady = false;
+    int brokerLaunches = 0;
+    controller.setWindowsEngineCallbacks([&](const QString& rawArgs) {
+        ++brokerLaunches;
+        return launchInertBrokerProcess(bundle.path(), rawArgs);
+    }, [&] { return brokerReady; });
     controller.chooseDirectory(QUrl::fromLocalFile(bundle.path()));
     controller.setEnabled(true);
     QVERIFY(!controller.canTune());
     QVERIFY(controller.setCheckUrl("https://example.invalid/status"));
+    QVERIFY(!controller.canTune());
+    brokerReady = true;
     QVERIFY(controller.canTune());
 
     controller.tuneProfiles();
@@ -570,6 +601,7 @@ void ZapretControllerTests::picksStableProfileAndRestoresOnFailureOrCancel()
     QCOMPARE(controller.selectedProfile(), first);
     controller.stop();
     QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 4000);
+    QVERIFY(brokerLaunches > 2);
 #else
     QSKIP("Inert winws launch test requires Windows.");
 #endif
@@ -599,7 +631,7 @@ void ZapretControllerTests::managesNativeLinuxProfiles()
     QVERIFY(!ZapretController::readLaunchProfile(bundle.path(), "general (Shell).conf"));
     QVERIFY(!ZapretController::readLaunchProfile(bundle.path(), "../general.conf"));
 
-    ZapretController controller(bundle.filePath("zapret.ini"));
+    ZapretController controller(bundle.filePath("zapret.ini"), nullptr, nullptr, quint16{200});
     QVERIFY(controller.supported());
     controller.chooseDirectory(QUrl::fromLocalFile(bundle.path()));
     QCOMPARE(controller.profiles(), QStringList{"general.conf"});
@@ -612,6 +644,7 @@ void ZapretControllerTests::managesNativeLinuxProfiles()
     QTRY_COMPARE_WITH_TIMEOUT(readFile(marker), QByteArray{"--filter-tcp=443"}, 5000);
 
     QVERIFY(!controller.saveCustomProfile({}, "Bad queue", "--qnum=65536 --filter-tcp=443"));
+    QVERIFY(!controller.saveCustomProfile({}, "Different queue", "--qnum=201 --filter-tcp=443"));
     QVERIFY(!controller.saveCustomProfile({}, "Two queues", "--qnum=1 --qnum=2 --filter-tcp=443"));
     QVERIFY(!controller.saveCustomProfile({}, "Missing queue", "--filter-tcp=443"));
     QVERIFY(controller.saveCustomProfile({}, "Custom", "--qnum=200\n--filter-tcp=80"));
@@ -633,6 +666,60 @@ void ZapretControllerTests::managesNativeLinuxProfiles()
     QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 5000);
     const ZapretController reopened(bundle.filePath("zapret.ini"));
     QVERIFY(reopened.profiles().contains(custom));
+}
+
+void ZapretControllerTests::rebindsOnlyValidSavedQueueArguments()
+{
+    QVERIFY2(::geteuid() != 0, "Run the native Linux test as a standard user.");
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QDir bundle(QDir(temporary.path()).canonicalPath());
+    QVERIFY(bundle.mkpath("nfq"));
+    QVERIFY(QFile::copy(QCoreApplication::applicationFilePath(), bundle.filePath("nfq/nfqws")));
+    const auto settingsPath = bundle.filePath("zapret.ini");
+    const QString valid = "custom:10000000-0000-0000-0000-000000000001";
+    const QString duplicate = "custom:10000000-0000-0000-0000-000000000002";
+    const QString invalid = "custom:10000000-0000-0000-0000-000000000003";
+    const QString quoted = "custom:10000000-0000-0000-0000-000000000004";
+    const auto profileKey = [](const QString& id) { return "customProfiles/" + id + "/arguments"; };
+    const QMap<QString, QString> stored{
+        {valid, "  --qnum=39022\n--filter-tcp=80  "},
+        {duplicate, "--qnum=2 --qnum=3 --filter-tcp=443"},
+        {invalid, "--qnum=65536 --filter-tcp=443"},
+        {quoted, "--qnum=\"7\" --hostlist=\"%LISTS%test --qnum=9.txt\""},
+    };
+    {
+        QSettings settings(settingsPath, QSettings::IniFormat);
+        settings.setValue("bundle", bundle.path());
+        settings.setValue("profile", valid);
+        int index = 0;
+        for (auto item = stored.cbegin(); item != stored.cend(); ++item) {
+            settings.setValue("customProfiles/" + item.key() + "/name", QStringLiteral("Saved %1").arg(++index));
+            settings.setValue(profileKey(item.key()), item.value());
+        }
+        settings.sync();
+        QCOMPARE(settings.status(), QSettings::NoError);
+    }
+    ZapretController controller(settingsPath, nullptr, nullptr, quint16{200});
+    QCOMPARE(controller.selectedProfile(), valid);
+    QCOMPARE(controller.profileArgumentsText(valid), "  --qnum=200\n--filter-tcp=80  ");
+    QCOMPARE(controller.profileArgumentsText(duplicate), stored.value(duplicate));
+    QCOMPARE(controller.profileArgumentsText(invalid), stored.value(invalid));
+    QCOMPARE(controller.profileArgumentsText(quoted), "--qnum=\"200\" --hostlist=\"%LISTS%test --qnum=9.txt\"");
+    controller.setEnabled(true);
+    controller.start();
+    QVERIFY2(controller.running(), qPrintable(controller.error()));
+    QTRY_COMPARE_WITH_TIMEOUT(readFile(bundle.filePath("nfq/inert-launch.txt")), QByteArray{"--filter-tcp=80"}, 5000);
+    controller.stop();
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 5000);
+
+    QSettings settings(settingsPath, QSettings::IniFormat);
+    for (auto item = stored.cbegin(); item != stored.cend(); ++item)
+        QCOMPARE(settings.value(profileKey(item.key())).toString(), item.value());
+    QVERIFY(!controller.saveCustomProfile(valid, "Saved 1", "--qnum=39022 --filter-tcp=80"));
+    QVERIFY(controller.saveCustomProfile(valid, "Saved 1", controller.profileArgumentsText(valid)));
+    settings.sync();
+    QCOMPARE(settings.value(profileKey(valid)).toString(), "--qnum=200\n--filter-tcp=80");
 }
 
 void ZapretControllerTests::selectsStableNativeLinuxProfile()

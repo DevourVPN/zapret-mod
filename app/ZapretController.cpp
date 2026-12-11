@@ -147,12 +147,51 @@ constexpr int SwitchConfirmationMilliseconds = 500;
 }
 #endif
 
+const QRegularExpression& profileArgumentPattern()
+{
+    static const QRegularExpression pattern(
+        QStringLiteral(R"zapret(\s*--([a-z0-9-]+)(?:=(?:"([^"\r\n]+)"|([^\s"]+)))?(?=\s|\z))zapret"));
+    return pattern;
+}
+
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+bool validQueueNumber(QStringView value)
+{
+    bool ok = false;
+    const auto queue = value.toUInt(&ok);
+    return ok && queue <= 65535 && value == QString::number(queue);
+}
+
+QString rebindStoredQueue(QString arguments, quint16 requiredQueue)
+{
+    const auto text = QStringView(arguments).trimmed();
+    const auto leadingSpace = text.data() - arguments.constData();
+    qsizetype queueStart = -1;
+    qsizetype queueLength = 0;
+    for (qsizetype offset = 0; offset < text.size();) {
+        const auto match = profileArgumentPattern().matchView(text, offset, QRegularExpression::NormalMatch,
+            QRegularExpression::AnchorAtOffsetMatchOption);
+        if (!match.hasMatch()) return arguments;
+        offset = match.capturedEnd();
+        if (match.capturedView(1) != u"qnum") continue;
+
+        const int valueCapture = match.capturedView(2).isEmpty() ? 3 : 2;
+        const auto value = match.capturedView(valueCapture);
+        if (queueStart >= 0 || !validQueueNumber(value)) return arguments;
+        queueStart = leadingSpace + match.capturedStart(valueCapture);
+        queueLength = value.size();
+    }
+    // Queue assignment belongs to the new installation. Rewrite the old queue
+    // in the loaded copy without altering profile settings or other options.
+    if (queueStart >= 0) arguments.replace(queueStart, queueLength, QString::number(requiredQueue));
+    return arguments;
+}
+#endif
+
 [[nodiscard]] std::optional<QStringList> profileArguments(const QString& command, const QDir& root)
 {
     if (command.size() >= CommandCharactersLimit || command.contains(QChar::Null)) return std::nullopt;
     const auto text = command.trimmed();
-    static const QRegularExpression argument(
-        QStringLiteral(R"zapret(\s*--([a-z0-9-]+)(?:=(?:"([^"\r\n]+)"|([^\s"]+)))?(?=\s|\z))zapret"));
     static const QRegularExpression scalar(QStringLiteral(R"(\A[A-Za-z0-9_.,+:=\-]+\z)"));
     static const QRegularExpression resource(
         QStringLiteral(R"(\A%(BIN|LISTS)%([A-Za-z0-9_][A-Za-z0-9_. -]*\.(?:bin|txt))\z)"));
@@ -171,7 +210,7 @@ constexpr int SwitchConfirmationMilliseconds = 500;
     static const QSet<QString> listOptions{"hostlist", "hostlist-exclude", "ipset", "ipset-exclude"};
     QStringList arguments;
     for (qsizetype offset = 0; offset < text.size();) {
-        const auto match = argument.match(text, offset, QRegularExpression::NormalMatch,
+        const auto match = profileArgumentPattern().match(text, offset, QRegularExpression::NormalMatch,
             QRegularExpression::AnchorAtOffsetMatchOption);
         if (!match.hasMatch()) return std::nullopt;
         offset = match.capturedEnd();
@@ -179,9 +218,7 @@ constexpr int SwitchConfirmationMilliseconds = 500;
         auto value = match.captured(2).isEmpty() ? match.captured(3) : match.captured(2);
 #if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
         if (option == "qnum") {
-            bool ok = false;
-            const auto queue = value.toUInt(&ok);
-            if (!ok || value != QString::number(queue) || queue > 65535) return std::nullopt;
+            if (!validQueueNumber(value)) return std::nullopt;
         } else
 #endif
         if (scalarOptions.contains(option)) {
@@ -248,7 +285,7 @@ constexpr int SwitchConfirmationMilliseconds = 500;
 }
 
 [[nodiscard]] std::optional<ZapretLaunchProfile> resolveArguments(const QString& directory,
-    const QString& command)
+    const QString& command, const std::optional<quint16> requiredQueue = std::nullopt)
 {
     const QDir root(directory);
     const auto executable = bundleExecutable(directory);
@@ -258,11 +295,15 @@ constexpr int SwitchConfirmationMilliseconds = 500;
 #if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
     qsizetype queues = 0;
     for (const auto& argument : *arguments) {
-        if (argument.startsWith(QStringLiteral("--qnum="))) ++queues;
+        if (!argument.startsWith(QStringLiteral("--qnum="))) continue;
+        ++queues;
+        if (requiredQueue && argument != QStringLiteral("--qnum=%1").arg(*requiredQueue)) return std::nullopt;
     }
     if (queues != 1) return std::nullopt;
+#else
+    Q_UNUSED(requiredQueue)
 #endif
-    return ZapretLaunchProfile{executable, QFileInfo(executable).absolutePath(), std::move(*arguments)};
+    return ZapretLaunchProfile{executable, QFileInfo(executable).absolutePath(), std::move(*arguments), command};
 }
 
 [[nodiscard]] bool isCustomProfileId(const QString& id)
@@ -295,12 +336,44 @@ constexpr int SwitchConfirmationMilliseconds = 500;
     CloseHandle(snapshot);
     return found;
 }
+
+[[nodiscard]] HANDLE launchOwnedWindowsProcess(const ZapretLaunchProfile& profile, bool tuning)
+{
+    // The local controller harness exercises an inert process from an already
+    // elevated test shell. Production panels always supply a broker callback.
+    if (!IsUserAnAdmin()) return nullptr;
+    QStringList quoted;
+    for (const auto& argument : profile.arguments)
+        quoted.append(u'"' + QDir::toNativeSeparators(argument) + u'"');
+    const auto parameters = quoted.join(u' ').toStdWString();
+    const auto image = QDir::toNativeSeparators(profile.executable).toStdWString();
+    const auto workingDirectory = QDir::toNativeSeparators(profile.workingDirectory).toStdWString();
+    const auto heldImage = CreateFileW(image.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (heldImage == INVALID_HANDLE_VALUE) return nullptr;
+    const auto closeImage = qScopeGuard([heldImage] { CloseHandle(heldImage); });
+    FILE_ATTRIBUTE_TAG_INFO imageAttributes{};
+    if (!GetFileInformationByHandleEx(heldImage, FileAttributeTagInfo, &imageAttributes, sizeof(imageAttributes)) ||
+        (imageAttributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) return nullptr;
+
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    if (tuning) launch.fMask |= SEE_MASK_FLAG_NO_UI;
+    launch.lpVerb = L"open";
+    launch.lpFile = image.c_str();
+    launch.lpParameters = parameters.c_str();
+    launch.lpDirectory = workingDirectory.c_str();
+    launch.nShow = SW_HIDE;
+    return ShellExecuteExW(&launch) ? launch.hProcess : nullptr;
+}
 #endif
 
 } // namespace
 
-ZapretController::ZapretController(QString settingsPath, QObject* parent, QNetworkAccessManager* checkNetwork)
-    : QObject(parent), settingsPath_(std::move(settingsPath)), checkNetwork_(checkNetwork)
+ZapretController::ZapretController(QString settingsPath, QObject* parent, QNetworkAccessManager* checkNetwork,
+    const std::optional<quint16> requiredQueue)
+    : QObject(parent), settingsPath_(std::move(settingsPath)), requiredQueue_(requiredQueue), checkNetwork_(checkNetwork)
 {
     connect(&processTimer_, &QTimer::timeout, this, &ZapretController::observeProcess);
     tuningTimer_.setSingleShot(true);
@@ -318,10 +391,13 @@ ZapretController::ZapretController(QString settingsPath, QObject* parent, QNetwo
         if (customProfiles_.size() == CustomProfileLimit) break;
         if (!isCustomProfileId(id)) continue;
         const auto name = settings.value(id + "/name").toString().trimmed();
-        const auto arguments = settings.value(id + "/arguments").toString();
+        auto arguments = settings.value(id + "/arguments").toString();
         if (validCustomProfileName(name) && !arguments.trimmed().isEmpty() &&
             arguments.size() < CommandCharactersLimit && !arguments.contains(QChar::Null)) {
-            customProfiles_.insert(id, CustomProfile{name, arguments});
+#if defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
+            if (requiredQueue_) arguments = rebindStoredQueue(std::move(arguments), *requiredQueue_);
+#endif
+            customProfiles_.insert(id, CustomProfile{name, std::move(arguments)});
         }
     }
     refresh();
@@ -371,7 +447,7 @@ void ZapretController::setEnabled(bool enabled)
 bool ZapretController::tuningRequiresAdmin() const
 {
 #ifdef _WIN32
-    return !IsUserAnAdmin();
+    return windowsReady_ ? !windowsReady_() : !IsUserAnAdmin();
 #else
     return false;
 #endif
@@ -405,6 +481,22 @@ std::optional<ZapretLaunchProfile> ZapretController::readLaunchProfile(
     return resolveArguments(directory, readProfileCommand(directory, fileName));
 }
 
+#ifdef Q_OS_WIN
+std::optional<ZapretLaunchProfile> ZapretController::resolveEngineProfile(
+    const QString& bundleDirectory, const QString& arguments)
+{
+    const auto directory = QDir::cleanPath(QDir::fromNativeSeparators(bundleDirectory));
+    return resolveArguments(directory, arguments);
+}
+
+void ZapretController::setWindowsEngineCallbacks(
+    std::function<void*(const QString&)> launch, std::function<bool()> ready)
+{
+    windowsLaunch_ = std::move(launch);
+    windowsReady_ = std::move(ready);
+}
+#endif
+
 QStringList ZapretController::profiles() const
 {
     return builtinProfiles_ + customProfiles_.keys();
@@ -429,7 +521,7 @@ QString ZapretController::profileArgumentsText(const QString& id) const
 
 std::optional<ZapretLaunchProfile> ZapretController::resolveProfile(const QString& id) const
 {
-    return resolveArguments(directory_, profileArgumentsText(id));
+    return resolveArguments(directory_, profileArgumentsText(id), requiredQueue_);
 }
 
 bool ZapretController::applyPending() const
@@ -500,7 +592,7 @@ bool ZapretController::saveCustomProfile(const QString& id, const QString& name,
         }
     }
     const auto arguments = argumentsText.trimmed();
-    if (!resolveArguments(directory_, arguments)) { updateError("configuration"); return false; }
+    if (!resolveArguments(directory_, arguments, requiredQueue_)) { updateError("configuration"); return false; }
     if (settingsPath_.isEmpty()) { updateError("storage"); return false; }
     const auto profileId = id.isEmpty() ? "custom:" + QUuid::createUuid().toString(QUuid::WithoutBraces) : id;
     const auto key = "customProfiles/" + profileId;
@@ -640,34 +732,6 @@ void ZapretController::startProcess(RunningProfile profile)
 {
 #ifdef _WIN32
     if (anotherZapretRunning()) { handleLaunchFailure("already_running"); return; }
-
-    // Arguments cannot contain quotes or trailing path separators. Quoting each
-    // entire argument preserves spaces in both the bundle path and list names.
-    QStringList quoted;
-    for (const auto& argument : profile.launch.arguments)
-        quoted.append(u'"' + QDir::toNativeSeparators(argument) + u'"');
-    const auto parameters = quoted.join(u' ').toStdWString();
-    const auto image = QDir::toNativeSeparators(profile.launch.executable).toStdWString();
-    const auto workingDirectory = QDir::toNativeSeparators(profile.launch.workingDirectory).toStdWString();
-    const auto heldImage = CreateFileW(image.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (heldImage == INVALID_HANDLE_VALUE) { handleLaunchFailure("launch"); return; }
-    const auto closeImage = qScopeGuard([heldImage] { CloseHandle(heldImage); });
-    FILE_ATTRIBUTE_TAG_INFO imageAttributes{};
-    if (!GetFileInformationByHandleEx(heldImage, FileAttributeTagInfo, &imageAttributes, sizeof(imageAttributes)) ||
-        (imageAttributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-        handleLaunchFailure("launch");
-        return;
-    }
-    SHELLEXECUTEINFOW launch{};
-    launch.cbSize = sizeof(launch);
-    launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-    if (tuning_) launch.fMask |= SEE_MASK_FLAG_NO_UI;
-    launch.lpVerb = IsUserAnAdmin() ? L"open" : L"runas";
-    launch.lpFile = image.c_str();
-    launch.lpParameters = parameters.c_str();
-    launch.lpDirectory = workingDirectory.c_str();
-    launch.nShow = SW_HIDE;
     cancelStart_ = false;
     starting_ = true;
     updateError();
@@ -676,15 +740,22 @@ void ZapretController::startProcess(RunningProfile profile)
         updateError();
         return;
     }
-    const auto launched = ShellExecuteExW(&launch);
-    const auto launchError = launched ? ERROR_SUCCESS : GetLastError();
+    process_ = windowsLaunch_ ? windowsLaunch_(profile.launch.sourceArguments)
+                             : launchOwnedWindowsProcess(profile.launch, tuning_.has_value());
     starting_ = false;
-    if (!launched || !launch.hProcess) {
-        if (cancelStart_ || !enabled_) updateError();
-        else handleLaunchFailure(launchError == ERROR_CANCELLED ? "elevation_cancelled" : "launch");
+    if (cancelStart_ || !enabled_) {
+        if (process_) {
+            TerminateProcess(process_, ERROR_CANCELLED);
+            CloseHandle(process_);
+            process_ = nullptr;
+        }
+        updateError();
         return;
     }
-    process_ = launch.hProcess;
+    if (!process_) {
+        handleLaunchFailure("launch");
+        return;
+    }
 #elif defined(Q_OS_LINUX) && !defined(Q_OS_ANDROID)
     if (::geteuid() == 0) { handleLaunchFailure("privileged_manager"); return; }
     starting_ = true;

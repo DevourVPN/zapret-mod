@@ -1,17 +1,17 @@
 {
-  "schema": 3,
+  "schema": 4,
   "name": "Zapret",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "companion": {
     "windows-x64": {
-      "tag": "v1.2.0",
+      "tag": "v1.3.0",
       "asset": "ZapretMod-Windows-AMD64.exe",
-      "sha256": "930ed7b4f3dd4ba8237453f7be4c2f0b3ecd854c9f27a5a5d4a0f22ecea5b135"
+      "sha256": "2d6715e2a8cd6337789ca4ccd00f67e43e3a32b0237bad7810fafa998fef872e"
     },
     "linux-x64": {
-      "tag": "v1.2.0",
+      "tag": "v1.3.0",
       "asset": "ZapretMod-Linux-AMD64.AppImage",
-      "sha256": "535c2da77c1672f8b553d93ad3ae5a13c557f6e53273090d52f17c82657701dc"
+      "sha256": "8af16c9720c4c33cdcfd42a11db86ee4239ede0d96e54c899f146bf8cf303d86"
     }
   }
 }

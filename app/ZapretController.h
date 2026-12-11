@@ -9,6 +9,7 @@
 #include <QUrl>
 #include <QVariantList>
 
+#include <functional>
 #include <optional>
 
 class QNetworkAccessManager;
@@ -21,6 +22,7 @@ struct ZapretLaunchProfile {
     QString executable;
     QString workingDirectory;
     QStringList arguments;
+    QString sourceArguments;
 };
 
 class ZapretController final : public QObject {
@@ -51,7 +53,7 @@ class ZapretController final : public QObject {
 
 public:
     explicit ZapretController(QString settingsPath, QObject* parent = nullptr,
-        QNetworkAccessManager* checkNetwork = nullptr);
+        QNetworkAccessManager* checkNetwork = nullptr, std::optional<quint16> requiredQueue = std::nullopt);
     ~ZapretController() override;
 
     [[nodiscard]] bool supported() const;
@@ -93,6 +95,11 @@ public:
 
     [[nodiscard]] static std::optional<ZapretLaunchProfile> readLaunchProfile(
         const QString& bundleDirectory, const QString& fileName);
+#ifdef Q_OS_WIN
+    [[nodiscard]] static std::optional<ZapretLaunchProfile> resolveEngineProfile(
+        const QString& bundleDirectory, const QString& arguments);
+    void setWindowsEngineCallbacks(std::function<void*(const QString&)> launch, std::function<bool()> ready);
+#endif
 
 signals:
     void changed();
@@ -140,6 +147,7 @@ private:
     void connectionCheckFinished(QNetworkReply* reply);
 
     const QString settingsPath_;
+    const std::optional<quint16> requiredQueue_;
     QString directory_;
     QStringList builtinProfiles_;
     QMap<QString, CustomProfile> customProfiles_;
@@ -158,6 +166,10 @@ private:
     QProcess* process_ = nullptr;
 #else
     void* process_ = nullptr;
+#endif
+#ifdef Q_OS_WIN
+    std::function<void*(const QString&)> windowsLaunch_;
+    std::function<bool()> windowsReady_;
 #endif
     QTimer processTimer_;
     QElapsedTimer switchLaunchTimer_;

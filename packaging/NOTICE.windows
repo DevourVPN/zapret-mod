@@ -1,0 +1,15 @@
+This Windows runtime includes the unmodified winws executable and its Cygwin DLL
+from Zapret v72.13. Zapret is distributed under its MIT license and its source is
+at https://github.com/bol-van/zapret/tree/v72.13 . The Zapret copyright and MIT
+notice are included as Zapret-MIT.txt.
+
+WinDivert.dll and WinDivert64.sys match the WinDivert 2.2.2-A binary release.
+WinDivert is provided under the LGPL v3 option. Its complete license notice is
+included as WinDivert-LICENSE.txt. Source for this release is at
+https://github.com/basil00/WinDivert/tree/v2.2.2 .
+
+The Cygwin DLL reports version 3.4.10. Cygwin's API library is available under
+the LGPL v3 or later and the Cygwin linking exception. The separate Cygwin DLL
+can be replaced with a compatible modified library when running an extracted
+copy of upstream winws. The license text is included as Cygwin-LGPL-3.0.txt.
+Cygwin license terms are at https://cygwin.com/licensing.html .
